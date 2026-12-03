@@ -1,0 +1,421 @@
+name: Alpha Bot
+
+# TEK DOSYA: coin listesi + bot kodu + zamanlama burada.
+# Repoda şu yola koy: .github/workflows/alpha-bot.yml
+
+on:
+  schedule:
+    # 15 dakikalık mum kapandıktan 2 dk sonra (GitHub birkaç dakika geciktirebilir)
+    - cron: "2,17,32,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      coins:
+        description: "İsteğe bağlı: coin listesi (ör. evaa,H:humanity_protocol). Boşsa aşağıdaki DEFAULT_COINS kullanılır."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Botu çalıştır
+        env:
+          # ntfy topic: secret varsa onu kullanır, yoksa sağdaki isme düşer.
+          # Repo PUBLIC ise secret ekle (Settings > Secrets > Actions > NTFY_TOPIC) ve buradaki ismi sil.
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'ema7_ema25_sprtrnd15_k4x9q2' }}
+          EVENT: ${{ github.event_name }}
+          COINS: ${{ github.event.inputs.coins }}
+          INTERVAL: "15m"
+          NEAR_PCT: "1.0"      # EMA7/EMA25 "yakın" eşiği (%)
+          ST_FRESH: "3"        # Supertrend kaç mum içinde döndüyse "yeni" sayılsın
+          CROSS_FRESH: "3"     # EMA kesişimi kaç mum içindeyse "yeni" sayılsın
+          # >>> HER GÜN BURAYI DÜZENLE: satır başına 1 coin (ticker, ALPHA_ID, 0x kontrat veya ticker:isim_ipucu)
+          DEFAULT_COINS: |
+            evaa
+            ake
+            aria
+            mars:marscoin
+            H:humanity_protocol
+            pieverse
+            wlfi
+        run: |
+          python3 - <<'PYEOF'
+          """Binance Alpha sinyal botu (varsayılan 15 dakikalık mum).
+
+          coins.txt'deki Alpha coinleri tarar. Sadece YÜKSELİŞ (long) sinyali arar:
+
+            Supertrend yeni yukarı döndü (son ST_FRESH mum içinde) VE aşağıdakilerden biri:
+              a) EMA7, EMA25'i yukarı yeni kesti (son CROSS_FRESH mum) ya da kesmek üzere
+                 (EMA7 < EMA25, fark <= NEAR_PCT, fark kapanıyor, EMA7 yükseliyor)
+              b) EMA7 ile EMA25 birbirine yakın (fark <= NEAR_PCT)
+
+          Sinyal, son kapanmış mumda yeni oluştuysa (bir önceki mumda yoksa) ntfy'ye bildirim gider.
+          Alım satım YAPMAZ, sadece bildirim gönderir.
+          """
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+
+          NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
+          NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
+
+          INTERVAL = os.environ.get("INTERVAL", "15m")
+          QUOTE = os.environ.get("QUOTE", "USDT")
+          EMA_FAST = int(os.environ.get("EMA_FAST", "7"))
+          EMA_SLOW = int(os.environ.get("EMA_SLOW", "25"))
+          ST_PERIOD = int(os.environ.get("ST_PERIOD", "10"))
+          ST_MULT = float(os.environ.get("ST_MULT", "3.0"))
+          NEAR_PCT = float(os.environ.get("NEAR_PCT", "1.0"))      # EMA7/25 "yakın" eşiği (%)
+          ST_FRESH = int(os.environ.get("ST_FRESH", "3"))          # Supertrend "yeni" = son N mum
+          CROSS_FRESH = int(os.environ.get("CROSS_FRESH", "3"))    # EMA kesişimi "yeni" = son N mum
+          MIN_BARS = 60
+          INTERVAL_MIN = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60}.get(INTERVAL, 15)
+
+          BASE = "https://www.binance.com/bapi/defi/v1/public"
+          TOKEN_LIST_URL = f"{BASE}/wallet-direct/buw/wallet/cex/alpha/all/token/list"
+          KLINES_URL = f"{BASE}/alpha-trade/klines"
+          UA = {"User-Agent": "Mozilla/5.0 (alpha-signal-bot)", "Accept": "application/json"}
+
+
+          # ---------------------------------------------------------------- HTTP
+          def http_json(url, data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              headers = dict(UA)
+              if body:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=body, headers=headers)
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  return json.loads(r.read().decode())
+
+
+          def api_data(url):
+              payload = http_json(url)
+              if isinstance(payload, dict):
+                  if payload.get("success") is False or payload.get("code") not in (None, "000000"):
+                      raise RuntimeError(f"API hatası: {payload.get('message') or payload.get('code')}")
+                  return payload.get("data")
+              return payload
+
+
+          # ---------------------------------------------------------------- Alpha verisi
+          def fetch_token_list():
+              data = api_data(TOKEN_LIST_URL)
+              if not data:
+                  raise RuntimeError("Alpha token listesi boş geldi")
+              return data
+
+
+          def refine_by_name(cands, hint):
+              """Aynı ticker'dan birden fazla token varsa isim ipucuyla daralt (yumuşak: tutmazsa listeyi bozmaz)."""
+              h = hint.replace("_", " ").replace("-", " ").lower().strip()
+              words = h.split()
+
+              def nm(t):
+                  return str(t.get("name", "")).lower()
+
+              preds = (
+                  lambda t: all(w in nm(t) for w in words),
+                  lambda t: any(w in nm(t) for w in words),
+                  lambda t: bool(nm(t)) and nm(t) in h,
+              )
+              for pred in preds:
+                  sub = [t for t in cands if pred(t)]
+                  if sub:
+                      return sub
+              return cands
+
+
+          def resolve(item, tokens):
+              """coins.txt satırını (ticker, ALPHA_123 ya da 0x kontrat) bir token kaydına çevirir."""
+              key = item.strip()
+              hint = ""
+              if ":" in key and not key.lower().startswith("0x"):
+                  key, hint = key.split(":", 1)  # ör. H:humanity_protocol
+                  key, hint = key.strip(), hint.strip()
+              up = key.upper()
+              if up.startswith("ALPHA_"):
+                  for t in tokens:
+                      if str(t.get("alphaId", "")).upper() == up:
+                          return t
+                  return {"alphaId": up, "symbol": up}
+              if key.lower().startswith("0x"):
+                  for t in tokens:
+                      if str(t.get("contractAddress", "")).lower() == key.lower():
+                          return t
+                  raise ValueError("bu kontrat Alpha listesinde yok")
+              matches = [t for t in tokens if str(t.get("symbol", "")).upper() == up]
+              if not matches:  # ticker tutmazsa isimden dene
+                  matches = [t for t in tokens if key.lower() in str(t.get("name", "")).lower()]
+              if not matches:
+                  raise ValueError("Alpha listesinde bulunamadı")
+              if hint:
+                  matches = refine_by_name(matches, hint)
+
+              def vol(t):
+                  try:
+                      return float(t.get("volume24h") or 0)
+                  except ValueError:
+                      return 0.0
+
+              return max(matches, key=vol)  # aynı ticker'dan birden fazlaysa en hacimlisi
+
+
+          def fetch_candles(alpha_id):
+              url = (
+                  f"{KLINES_URL}?symbol={alpha_id}{QUOTE}"
+                  f"&interval={INTERVAL}&limit=500"
+              )
+              rows = api_data(url)
+              if not rows:
+                  raise ValueError("mum verisi boş")
+              now_ms = time.time() * 1000
+              candles = []
+              for r in rows:
+                  if len(r) < 7:
+                      raise ValueError("beklenmeyen kline formatı")
+                  o, h, l, c = float(r[1]), float(r[2]), float(r[3]), float(r[4])
+                  if h < l:
+                      raise ValueError("beklenmeyen kline formatı (high < low)")
+                  close_time = float(r[6])
+                  if close_time <= now_ms:  # sadece kapanmış mumlar
+                      candles.append((float(r[0]), o, h, l, c))
+              candles.sort(key=lambda x: x[0])
+              return {
+                  "high": [x[2] for x in candles],
+                  "low": [x[3] for x in candles],
+                  "close": [x[4] for x in candles],
+              }
+
+
+          # ---------------------------------------------------------------- Göstergeler
+          def ema(values, n):
+              out = [None] * len(values)
+              if len(values) < n:
+                  return out
+              e = sum(values[:n]) / n
+              out[n - 1] = e
+              k = 2 / (n + 1)
+              for i in range(n, len(values)):
+                  e = values[i] * k + e * (1 - k)
+                  out[i] = e
+              return out
+
+
+          def supertrend(high, low, close, period=10, mult=3.0):
+              """+1 = yükseliş, -1 = düşüş, başlangıçta None. (TradingView mantığı, ATR = Wilder RMA)"""
+              n = len(close)
+              dirs = [None] * n
+              if n < period:
+                  return dirs
+              tr = [high[0] - low[0]]
+              for i in range(1, n):
+                  tr.append(max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1])))
+              atr = [None] * n
+              a = sum(tr[:period]) / period
+              atr[period - 1] = a
+              for i in range(period, n):
+                  a = (a * (period - 1) + tr[i]) / period
+                  atr[i] = a
+
+              fu = fl = None
+              d = 1
+              for i in range(period - 1, n):
+                  hl2 = (high[i] + low[i]) / 2
+                  bu, bl = hl2 + mult * atr[i], hl2 - mult * atr[i]
+                  if i == period - 1:
+                      fu, fl = bu, bl
+                      d = 1 if close[i] >= hl2 else -1
+                  else:
+                      pfu, pfl = fu, fl
+                      fu = bu if (bu < pfu or close[i - 1] > pfu) else pfu
+                      fl = bl if (bl > pfl or close[i - 1] < pfl) else pfl
+                      if d == -1:
+                          d = 1 if close[i] > fu else -1
+                      else:
+                          d = -1 if close[i] < fl else 1
+                  dirs[i] = d
+              return dirs
+
+
+          def indicators(c):
+              return {
+                  "close": c["close"],
+                  "e_fast": ema(c["close"], EMA_FAST),
+                  "e_slow": ema(c["close"], EMA_SLOW),
+                  "dirs": supertrend(c["high"], c["low"], c["close"], ST_PERIOD, ST_MULT),
+              }
+
+
+          # ---------------------------------------------------------------- Sinyal mantığı
+          def bars_since_up_flip(dirs, i):
+              """Supertrend'in yukarı döndüğü mumdan bu yana kaç mum geçti (0 = bu mum). Yoksa None."""
+              if dirs[i] != 1:
+                  return None
+              j = i
+              while j > 0 and dirs[j] == 1 and dirs[j - 1] == 1:
+                  j -= 1
+              if j > 0 and dirs[j] == 1 and dirs[j - 1] == -1:
+                  return i - j
+              return None
+
+
+          def bars_since_cross_up(ef, es, i, lookback):
+              """EMA hızlı, yavaşı yukarı kestiyse ve hâlâ üstündeyse kaç mum önce (yoksa None)."""
+              if ef[i] is None or es[i] is None or ef[i] <= es[i]:
+                  return None
+              for k in range(lookback):
+                  j = i - k
+                  if j < 1 or ef[j - 1] is None or es[j - 1] is None:
+                      return None
+                  if ef[j] > es[j] and ef[j - 1] <= es[j - 1]:
+                      return k
+              return None
+
+
+          def gap_pct(ind, i):
+              return (ind["e_fast"][i] - ind["e_slow"][i]) / ind["e_slow"][i] * 100
+
+
+          def evaluate(ind, i):
+              """i. mumdaki durumu değerlendirir. (eşleşti_mi, sebepler, ayrıntı)"""
+              ef, es, dirs = ind["e_fast"], ind["e_slow"], ind["dirs"]
+              if i < 1 or ef[i] is None or es[i] is None or ef[i - 1] is None or es[i - 1] is None:
+                  return False, [], {}
+              st_k = bars_since_up_flip(dirs, i)
+              gap, gap_prev = gap_pct(ind, i), gap_pct(ind, i - 1)
+              near = abs(gap) <= NEAR_PCT
+              cross_k = bars_since_cross_up(ef, es, i, CROSS_FRESH)
+              approaching = ef[i] < es[i] and near and gap > gap_prev and ef[i] > ef[i - 1]
+
+              info = {"st_k": st_k, "gap": gap, "cross_k": cross_k, "trend_up": dirs[i] == 1}
+              if st_k is None or st_k >= ST_FRESH:
+                  return False, [], info
+
+              reasons = []
+              if cross_k is not None:
+                  reasons.append(f"EMA{EMA_FAST}, EMA{EMA_SLOW}'i yukarı kesti ({cross_k * INTERVAL_MIN} dk önce)")
+              elif approaching:
+                  reasons.append(f"EMA{EMA_FAST}, EMA{EMA_SLOW}'i yukarı kesmek üzere (fark {gap:+.2f}%)")
+              elif near:
+                  reasons.append(f"EMA{EMA_FAST}/EMA{EMA_SLOW} birbirine yakın (fark {gap:+.2f}%)")
+              return bool(reasons), reasons, info
+
+
+          def check_coin(ind):
+              """(yeni_sinyal_mi, sebepler, ayrıntı) - sinyal son mumda yeni oluştuysa True."""
+              last = len(ind["close"]) - 1
+              now_ok, reasons, info = evaluate(ind, last)
+              prev_ok, _, _ = evaluate(ind, last - 1)
+              return (now_ok and not prev_ok), reasons, info
+
+
+          # ---------------------------------------------------------------- Bildirim / yardımcılar
+          def fmt_price(p):
+              if p >= 1000:
+                  return f"{p:,.2f}"
+              if p >= 1:
+                  return f"{p:.4f}"
+              return f"{p:.8f}"
+
+
+          def ntfy(title, message, priority=3, tags=None):
+              if not NTFY_TOPIC:
+                  print(f"[ntfy yok] {title}\n{message}\n")
+                  return
+              http_json(
+                  NTFY_SERVER,
+                  {"topic": NTFY_TOPIC, "title": title, "message": message,
+                   "priority": priority, "tags": tags or []},
+              )
+
+
+          def read_items():
+              raw = os.environ.get("COINS", "").strip()
+              if raw:
+                  items = raw.replace(",", " ").split()
+              else:
+                  default = os.environ.get("DEFAULT_COINS", "")
+                  lines = [ln.split("#")[0].strip() for ln in default.splitlines()]
+                  items = [x for ln in lines for x in ln.replace(",", " ").split()]
+              seen, out = set(), []
+              for it in items:
+                  if it.lower() not in seen:
+                      seen.add(it.lower())
+                      out.append(it)
+              return out
+
+
+          def label_of(tok):
+              sym, name = str(tok.get("symbol", "?")), str(tok.get("name", "") or "")
+              shown = sym if not name or name.lower() == sym.lower() else f"{sym} - {name}"
+              return f"{shown} ({tok.get('alphaId', '?')})"
+
+
+          def main():
+              items = read_items()
+              if not items:
+                  print("coins.txt boş, bakılacak coin yok.")
+                  return 0
+              manual = os.environ.get("EVENT", "") == "workflow_dispatch"
+
+              try:
+                  tokens = fetch_token_list()
+              except Exception as e:  # noqa: BLE001
+                  print(f"HATA: Alpha token listesi alınamadı: {e}", file=sys.stderr)
+                  if manual:
+                      ntfy("Bot hatası", f"Alpha token listesi alınamadı: {e}", 3, ["warning"])
+                  return 1
+
+              status, errors, ok_count = [], [], 0
+              for item in items:
+                  try:
+                      tok = resolve(item, tokens)
+                      candles = fetch_candles(tok["alphaId"])
+                      if len(candles["close"]) < MIN_BARS:
+                          raise ValueError(f"yeterli mum yok ({len(candles['close'])})")
+                      ind = indicators(candles)
+                      fired, reasons, info = check_coin(ind)
+                      price = candles["close"][-1]
+                      ok_count += 1
+
+                      if fired:
+                          st_min = info["st_k"] * INTERVAL_MIN
+                          lines = reasons + [
+                              f"Supertrend yukarı döndü ({st_min} dk önce)" if st_min else "Supertrend şimdi yukarı döndü",
+                              f"EMA{EMA_FAST}/EMA{EMA_SLOW} fark: {info['gap']:+.2f}%",
+                              f"Fiyat: {fmt_price(price)} {QUOTE}",
+                          ]
+                          if tok.get("percentChange24h") is not None:
+                              lines.append(f"24s: {tok['percentChange24h']}%")
+                          ntfy(f"{label_of(tok)} | Long sinyali ({INTERVAL})", "\n".join(lines),
+                               priority=4, tags=["chart_with_upwards_trend"])
+
+                      st = "yukarı" if info.get("trend_up") else "aşağı"
+                      if info.get("st_k") is not None:
+                          st += f" ({info['st_k'] * INTERVAL_MIN} dk önce döndü)"
+                      status.append(f"{label_of(tok)}: {fmt_price(price)} | ST {st} | EMA fark {info.get('gap', 0):+.2f}%")
+                  except Exception as e:  # noqa: BLE001
+                      errors.append(f"{item}: {e}")
+
+              for e in errors:
+                  print("HATA", e, file=sys.stderr)
+
+              if manual:  # elle çalıştırınca durum özeti gönder (test için)
+                  body = "\n".join(status + [f"HATA {e}" for e in errors]) or "veri yok"
+                  ntfy(f"Alpha bot durumu ({INTERVAL})", body, 3, ["bar_chart"])
+
+              return 1 if ok_count == 0 else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
