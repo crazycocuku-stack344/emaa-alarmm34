@@ -1,0 +1,189 @@
+name: supertrend-1m
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: supertrend-1m
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Izle ve bildir
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC_1M || secrets.NTFY_TOPIC }}
+          COINS_1M: ${{ vars.COINS_1M }}
+        run: |
+          cat > scan1m.py <<'PYEOF'
+          import json
+          import os
+          import re
+          import sys
+          import time
+
+          import requests
+
+          BASE = os.getenv("BINANCE_BASE", "https://data-api.binance.vision")
+          INTERVAL = "1m"
+          ATR_PERIOD = int(os.getenv("ST_PERIOD", "10"))
+          MULTIPLIER = float(os.getenv("ST_MULT", "3"))
+          NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
+          NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
+          DURATION = int(os.getenv("DURATION", "270"))   # bir calismanin acik kalma suresi (sn)
+          POLL = int(os.getenv("POLL", "15"))            # kac saniyede bir bakilacak
+          STATE_FILE = "state1m.json"
+
+
+          def supertrend(highs, lows, closes, period, mult):
+              n = len(closes)
+              tr = [highs[0] - lows[0]]
+              for i in range(1, n):
+                  tr.append(max(highs[i] - lows[i],
+                                abs(highs[i] - closes[i - 1]),
+                                abs(lows[i] - closes[i - 1])))
+              atr = [0.0] * n
+              atr[period - 1] = sum(tr[:period]) / period
+              for i in range(period, n):
+                  atr[i] = (atr[i - 1] * (period - 1) + tr[i]) / period
+              upper = [0.0] * n
+              lower = [0.0] * n
+              direction = [1] * n
+              for i in range(period - 1, n):
+                  hl2 = (highs[i] + lows[i]) / 2
+                  bu = hl2 + mult * atr[i]
+                  bl = hl2 - mult * atr[i]
+                  if i == period - 1:
+                      upper[i], lower[i] = bu, bl
+                      direction[i] = 1
+                      continue
+                  upper[i] = bu if (bu < upper[i - 1] or closes[i - 1] > upper[i - 1]) else upper[i - 1]
+                  lower[i] = bl if (bl > lower[i - 1] or closes[i - 1] < lower[i - 1]) else lower[i - 1]
+                  if direction[i - 1] == -1 and closes[i] > upper[i - 1]:
+                      direction[i] = 1
+                  elif direction[i - 1] == 1 and closes[i] < lower[i - 1]:
+                      direction[i] = -1
+                  else:
+                      direction[i] = direction[i - 1]
+              return direction
+
+
+          def check(symbol):
+              """Acik 1dk mumda asagidan yukariya donus varsa (mum_acilis, fiyat) dondurur."""
+              try:
+                  r = requests.get(f"{BASE}/api/v3/klines",
+                                   params={"symbol": symbol, "interval": INTERVAL, "limit": 200},
+                                   timeout=15)
+                  r.raise_for_status()
+                  k = r.json()
+                  if len(k) < ATR_PERIOD + 5:
+                      return None
+                  highs = [float(x[2]) for x in k]
+                  lows = [float(x[3]) for x in k]
+                  closes = [float(x[4]) for x in k]
+                  d = supertrend(highs, lows, closes, ATR_PERIOD, MULTIPLIER)
+                  if d[-1] == 1 and d[-2] == -1:
+                      return (k[-1][0], closes[-1])
+              except Exception as e:
+                  print(f"hata {symbol}: {e}", file=sys.stderr)
+              return None
+
+
+          def load_state():
+              try:
+                  with open(STATE_FILE, encoding="utf-8") as f:
+                      return json.load(f)
+              except Exception:
+                  return {}
+
+
+          def save_state(state):
+              newest = max(state.values(), default=0)
+              state = {s: t for s, t in state.items() if newest - t < 2 * 60 * 60 * 1000}
+              with open(STATE_FILE, "w", encoding="utf-8") as f:
+                  json.dump(state, f, indent=0, sort_keys=True)
+
+
+          def notify(title, body):
+              if not NTFY_TOPIC:
+                  print("NTFY_TOPIC yok, bildirim atilmadi.")
+                  return False
+              r = requests.post(f"{NTFY_SERVER}/{NTFY_TOPIC}",
+                                data=body.encode("utf-8"),
+                                headers={"Title": title.encode("utf-8"), "Tags": "green_circle"},
+                                timeout=20)
+              r.raise_for_status()
+              return True
+
+
+          def main():
+              raw = os.getenv("COINS_1M", "")
+              coins = []
+              for c in re.split(r"[\s,;]+", raw.upper()):
+                  c = c.strip()
+                  if c.endswith("USDT"):
+                      c = c[:-4]
+                  if c:
+                      coins.append(c)
+              if not coins:
+                  print("COINS_1M bos. Settings > Secrets and variables > Actions > Variables bolumune COINS_1M ekle (ornek: BTC,ETH,SOL).")
+                  return
+
+              r = requests.get(f"{BASE}/api/v3/exchangeInfo", timeout=30)
+              r.raise_for_status()
+              exist = {s["symbol"] for s in r.json()["symbols"]
+                       if s["quoteAsset"] == "USDT" and s["status"] == "TRADING"}
+              symbols = [c + "USDT" for c in coins if c + "USDT" in exist]
+              bad = [c for c in coins if c + "USDT" not in exist]
+              if bad:
+                  print("Binance'te USDT paritesi bulunamadi:", ", ".join(bad))
+              if not symbols:
+                  return
+              print("Izlenen:", ", ".join(symbols))
+
+              state = load_state()
+              end = time.time() + DURATION
+              while True:
+                  for s in symbols:
+                      res = check(s)
+                      if res and state.get(s) != res[0]:
+                          t, price = res
+                          try:
+                              if notify(f"1dk Supertrend YESIL: {s.replace('USDT', '')}",
+                                        f"{s.replace('USDT', '')}  {price}"):
+                                  state[s] = t
+                                  print("bildirim:", s, price)
+                          except Exception as e:
+                              print(f"ntfy hata: {e}", file=sys.stderr)
+                  if time.time() + POLL >= end:
+                      break
+                  time.sleep(POLL)
+              save_state(state)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          python scan1m.py
+      - name: state kaydet
+        run: |
+          if [ -n "$(git status --porcelain state1m.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state1m.json
+            git commit -m "state1m guncelle [skip ci]"
+            git pull --rebase
+            git push
+          fi
